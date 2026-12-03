@@ -8565,15 +8565,120 @@ function gHash(str){
   return h >>> 0;
 }
 
+/* ---------- 加密原语：SHA-256 派生 + ChaCha20 密钥流 ---------- */
+function rotr32(x, n){ return ((x >>> n) | (x << (32 - n))) >>> 0; }
+function u32be(b, i){ return ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0; }
+function u32le(b, i){ return (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0; }
+
+const SHA_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+function sha256(bytes){
+  const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const len = bytes.length;
+  const padLen = (((len + 9) + 63) >> 6) << 6;
+  const p = new Uint8Array(padLen);
+  p.set(bytes);
+  p[len] = 0x80;
+  const bits = len * 8;
+  const hi = Math.floor(bits / 4294967296), lo = bits >>> 0;
+  p[padLen - 8] = (hi >>> 24) & 255; p[padLen - 7] = (hi >>> 16) & 255;
+  p[padLen - 6] = (hi >>> 8) & 255;  p[padLen - 5] = hi & 255;
+  p[padLen - 4] = (lo >>> 24) & 255; p[padLen - 3] = (lo >>> 16) & 255;
+  p[padLen - 2] = (lo >>> 8) & 255;  p[padLen - 1] = lo & 255;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64){
+    for (let i = 0; i < 16; i++) w[i] = u32be(p, off + i * 4);
+    for (let i = 16; i < 64; i++){
+      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++){
+      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA_K[i] + w[i]) >>> 0;
+      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 8; i++){
+    out[i * 4] = (H[i] >>> 24) & 255; out[i * 4 + 1] = (H[i] >>> 16) & 255;
+    out[i * 4 + 2] = (H[i] >>> 8) & 255; out[i * 4 + 3] = H[i] & 255;
+  }
+  return out;
+}
+
+function catBytes(a, b){
+  const o = new Uint8Array(a.length + b.length);
+  o.set(a); o.set(b, a.length);
+  return o;
+}
+
+/* ChaCha20 一块：16 个 32 位字 */
+function chacha20Block(k, n, ctr){
+  const s = new Uint32Array(16);
+  s[0] = 0x61707865; s[1] = 0x3320646e; s[2] = 0x79622d32; s[3] = 0x6b206574;
+  for (let i = 0; i < 8; i++) s[4 + i] = u32le(k, i * 4);
+  s[12] = ctr >>> 0;
+  for (let i = 0; i < 3; i++) s[13 + i] = u32le(n, i * 4);
+  const x = new Uint32Array(s);
+  const qr = (a, b, c, d) => {
+    x[a] = (x[a] + x[b]) >>> 0; x[d] ^= x[a]; x[d] = ((x[d] << 16) | (x[d] >>> 16)) >>> 0;
+    x[c] = (x[c] + x[d]) >>> 0; x[b] ^= x[c]; x[b] = ((x[b] << 12) | (x[b] >>> 20)) >>> 0;
+    x[a] = (x[a] + x[b]) >>> 0; x[d] ^= x[a]; x[d] = ((x[d] << 8) | (x[d] >>> 24)) >>> 0;
+    x[c] = (x[c] + x[d]) >>> 0; x[b] ^= x[c]; x[b] = ((x[b] << 7) | (x[b] >>> 25)) >>> 0;
+  };
+  for (let i = 0; i < 10; i++){
+    qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+  }
+  for (let i = 0; i < 16; i++) x[i] = (x[i] + s[i]) >>> 0;
+  return x;
+}
+
+/* 密钥流：SHA-256 把 key 摊成 256 位，ChaCha20 逐块产出 21 位值 */
+function gibStreamV2(key){
+  const seed = new TextEncoder().encode("TNV/gib/v2|" + String(key));
+  const k = sha256(seed);
+  const n = sha256(catBytes(seed, new Uint8Array([0x6e, 0x6f, 0x6e, 0x63, 0x65]))).slice(0, 12);
+  let ctr = 0, blk = null, pos = 16;
+  return function(){
+    if (pos >= 16){ blk = chacha20Block(k, n, ctr++); pos = 0; }
+    return blk[pos++] & 0x1FFFFF;
+  };
+}
+
+/* 旧版密钥流（xorshift32），仅用于还原历史密文 */
+function gibStreamV1(key){
+  const r = makeRng("§gib§" + String(key));
+  return function(){ return Math.floor(r() * G_M); };
+}
+
 /* 编译：每个码位 + 密钥流 → 3 个乱码字符；末尾附 1 个 21 位校验字符 */
 function gibPack(text, key, wrap){
-  const r = makeRng("§gib§" + String(key));
+  const next = gibStreamV2(key);
   const cps = [];
   for (const ch of text) cps.push(ch.codePointAt(0));
   cps.push(gHash(text) & 0x1FFFFF);
   let out = "";
   for (let i = 0; i < cps.length; i++){
-    const v = (cps[i] + Math.floor(r() * G_M)) % G_M;
+    const v = (cps[i] + next()) % G_M;
     out += G_ALPH[Math.floor(v / 16384)] + G_ALPH[Math.floor(v / 128) % 128] + G_ALPH[v % 128];
     if (wrap && (i + 1) % 5 === 0) out += ((i + 1) % 30 === 0 ? "\n" : " ");
   }
@@ -8582,18 +8687,19 @@ function gibPack(text, key, wrap){
 
 /* 还原：非字符表内容（空格、换行、误贴的标点）一律忽略 */
 function gibUnpack(cipher, key){
-  const r = makeRng("§gib§" + String(key));
   const ix = [];
   for (const ch of String(cipher)){ const k = G_IX[ch]; if (k !== undefined) ix.push(k); }
   if (!ix.length) return { ok:false, msg:"没有识别到乱码字符" };
   if (ix.length % 3) return { ok:false, msg:"乱码长度不是 3 的倍数，可能被截断或掺入了别的内容" };
   if (ix.length < 6) return { ok:false, msg:"乱码太短" };
-  const cps = [];
-  for (let i = 0; i < ix.length; i += 3){
-    const v = ix[i] * 16384 + ix[i+1] * 128 + ix[i+2];
-    cps.push((v - Math.floor(r() * G_M) + G_M) % G_M);
+  function decode(stream){
+    const out = [];
+    for (let i = 0; i < ix.length; i += 3){
+      const v = ix[i] * 16384 + ix[i+1] * 128 + ix[i+2];
+      out.push(((v - stream()) % G_M + G_M) % G_M);
+    }
+    return out;
   }
-  /* 先按新版（1 个校验字符）试，再回退旧版（2 个校验字符） */
   function bodyText(body){
     let text = "", bad = 0;
     for (const cp of body){
@@ -8602,17 +8708,26 @@ function gibUnpack(cipher, key){
     }
     return { text, bad };
   }
-  if (cps.length >= 2){
-    const b = bodyText(cps.slice(0, -1));
-    if (b.bad === 0 && cps[cps.length - 1] === (gHash(b.text) & 0x1FFFFF))
-      return { ok:true, text:b.text, chars: b.text.length };
-  }
-  if (cps.length >= 3){
-    const b = bodyText(cps.slice(0, -2));
+  function attempt(cps, tail){
+    if (cps.length <= tail) return null;
+    const b = bodyText(cps.slice(0, -tail));
+    if (b.bad) return null;
+    if (tail === 1){
+      if (cps[cps.length - 1] === (gHash(b.text) & 0x1FFFFF))
+        return { ok:true, text:b.text, chars:b.text.length };
+      return null;
+    }
     const h = gHash(b.text);
-    if (b.bad === 0 && cps[cps.length - 2] === 0xE000 + (h % 0x1000) && cps[cps.length - 1] === 0xE000 + ((h >>> 12) % 0x1000))
-      return { ok:true, text:b.text, chars: b.text.length };
+    if (cps[cps.length - 2] === 0xE000 + (h % 0x1000) && cps[cps.length - 1] === 0xE000 + ((h >>> 12) % 0x1000))
+      return { ok:true, text:b.text, chars:b.text.length };
+    return null;
   }
+  /* 依次尝试：新密钥流（ChaCha20，1 校验）→ 旧密钥流（1 校验）→ 更旧（2 校验） */
+  let hit = attempt(decode(gibStreamV2(key)), 1);
+  if (hit) return hit;
+  const cps = decode(gibStreamV1(key));
+  hit = attempt(cps, 1) || attempt(cps, 2);
+  if (hit) return hit;
   let text = "", bad = 0;
   for (const cp of cps.slice(0, -2)){
     if (cp > 0x10FFFF){ bad++; continue; }
