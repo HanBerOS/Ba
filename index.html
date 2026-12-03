@@ -8652,9 +8652,11 @@ function chacha20Block(k, n, ctr){
   return x;
 }
 
-/* 密钥流：SHA-256 把 key 摊成 256 位，ChaCha20 逐块产出 21 位值 */
-function gibStreamV2(key){
-  const seed = new TextEncoder().encode("TNV/gib/v2|" + String(key));
+/* 密钥流：SHA-256 把 key 摊成 256 位，ChaCha20 逐块产出 21 位值
+   salt 存在时并入种子，让同一密钥的每次编译都换一条流（防流复用） */
+function gibStreamV2(key, salt){
+  const tag = (salt === undefined || salt === null) ? "" : "|" + salt;
+  const seed = new TextEncoder().encode("TNV/gib/v2|" + String(key) + tag);
   const k = sha256(seed);
   const n = sha256(catBytes(seed, new Uint8Array([0x6e, 0x6f, 0x6e, 0x63, 0x65]))).slice(0, 12);
   let ctr = 0, blk = null, pos = 16;
@@ -8664,19 +8666,32 @@ function gibStreamV2(key){
   };
 }
 
+/* 每条密文一个 21 位随机盐 */
+function gibSalt(){
+  try{
+    const u = new Uint32Array(1);
+    crypto.getRandomValues(u);
+    return u[0] & 0x1FFFFF;
+  }catch(e){
+    return Math.floor(Math.random() * G_M);
+  }
+}
+
 /* 旧版密钥流（xorshift32），仅用于还原历史密文 */
 function gibStreamV1(key){
   const r = makeRng("§gib§" + String(key));
   return function(){ return Math.floor(r() * G_M); };
 }
 
-/* 编译：每个码位 + 密钥流 → 3 个乱码字符；末尾附 1 个 21 位校验字符 */
+/* 编译：盐 + 每个码位 + 密钥流 → 3 个乱码字符；末尾附 1 个 21 位校验字符 */
 function gibPack(text, key, wrap){
-  const next = gibStreamV2(key);
+  const salt = gibSalt();
+  const next = gibStreamV2(key, salt);
   const cps = [];
   for (const ch of text) cps.push(ch.codePointAt(0));
   cps.push(gHash(text) & 0x1FFFFF);
-  let out = "";
+  let out = G_ALPH[Math.floor(salt / 16384)] + G_ALPH[Math.floor(salt / 128) % 128] + G_ALPH[salt % 128];
+  if (wrap) out += " ";
   for (let i = 0; i < cps.length; i++){
     const v = (cps[i] + next()) % G_M;
     out += G_ALPH[Math.floor(v / 16384)] + G_ALPH[Math.floor(v / 128) % 128] + G_ALPH[v % 128];
@@ -8692,9 +8707,9 @@ function gibUnpack(cipher, key){
   if (!ix.length) return { ok:false, msg:"没有识别到乱码字符" };
   if (ix.length % 3) return { ok:false, msg:"乱码长度不是 3 的倍数，可能被截断或掺入了别的内容" };
   if (ix.length < 6) return { ok:false, msg:"乱码太短" };
-  function decode(stream){
+  function decode(stream, from){
     const out = [];
-    for (let i = 0; i < ix.length; i += 3){
+    for (let i = (from || 0); i < ix.length; i += 3){
       const v = ix[i] * 16384 + ix[i+1] * 128 + ix[i+2];
       out.push(((v - stream()) % G_M + G_M) % G_M);
     }
@@ -8722,10 +8737,16 @@ function gibUnpack(cipher, key){
       return { ok:true, text:b.text, chars:b.text.length };
     return null;
   }
-  /* 依次尝试：新密钥流（ChaCha20，1 校验）→ 旧密钥流（1 校验）→ 更旧（2 校验） */
-  let hit = attempt(decode(gibStreamV2(key)), 1);
+  /* 依次尝试：盐 + ChaCha20 → 无盐 ChaCha20（早期版）→ 旧 xorshift（1 校验 / 2 校验） */
+  let hit;
+  if (ix.length >= 9){
+    const salt = ix[0] * 16384 + ix[1] * 128 + ix[2];
+    hit = attempt(decode(gibStreamV2(key, salt), 3), 1);
+    if (hit) return hit;
+  }
+  hit = attempt(decode(gibStreamV2(key), 0), 1);
   if (hit) return hit;
-  const cps = decode(gibStreamV1(key));
+  const cps = decode(gibStreamV1(key), 0);
   hit = attempt(cps, 1) || attempt(cps, 2);
   if (hit) return hit;
   let text = "", bad = 0;
